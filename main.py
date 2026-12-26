@@ -7602,9 +7602,10 @@ for _r in range(4):
             if 0 <= _rr < 4 and 0 <= _cc < 4:
                 _ns.append(_rr * 4 + _cc)
         _NEIGH.append(tuple(_ns))
-# EDGES[blank] = (neighbour, shift_nb, shift_blank, d_orig, d_trans, trans_nb)
+# EDGES[blank] = (neighbour, shift_nb, shift_blank, d_orig, d_trans,
+#                 trans_nb, mandel_base)
 _EDGES = [tuple((nb, 4 * nb, 4 * blank, blank - nb,
-                 _CM[blank] - _CM[nb], _CM[nb])
+                 _CM[blank] - _CM[nb], _CM[nb], blank * 16 + nb)
                 for nb in _NEIGH[blank]) for blank in range(16)]
 _MANDIST = [[0] * 16 for _ in range(16)]
 for _t in range(1, 16):
@@ -7627,6 +7628,8 @@ for _mode in (0, 1):
                 _SHIFT[_t] = [0, 0]
             _SHIFT[_t][_mode] = 20 * _gi + 4 * _i
 _SHIFT = [tuple(s) if s else (0, 0) for s in _SHIFT]
+_SHIFT0 = [s[0] for s in _SHIFT]
+_SHIFT1 = [s[1] for s in _SHIFT]
 _GOAL = sum((c + 1) << (4 * c) for c in range(15))
 _TABLES = None
 
@@ -7662,69 +7665,85 @@ def _initial(board, pos, man_total, tables):
 
 
 def solve(board):
-    """Optimal number of single-tile slides for one board (list of 16)."""
-    tables = _load_tables()
-    T0, T1, T2 = tables
+    """Optimal number of single-tile slides for one board (list of 16).
+
+    Bucket A* over f = g + h; within one f the deepest node (largest g,
+    smallest h) expands first, which cuts expansions roughly in half on
+    the hard boards versus plain LIFO.  The goal is accepted only when
+    popped from the lowest f bucket, so the returned count is proven
+    optimal by the exact search.
+    """
+    T0, T1, T2 = _load_tables()
     pos = [0] * 16
     for cell, t in enumerate(board):
         pos[t] = cell
     man_total = 0
     for t in range(1, 16):
         man_total += _MANDIST[t][pos[t]]
-    (pc0, pc1), (s0, s1) = _initial(board, pos, man_total, tables)
+    (pc0, pc1), (s0, s1) = _initial(board, pos, man_total, (T0, T1, T2))
     h = s0 if s0 > s1 else s1
     state = 0
     for cell, t in enumerate(board):
         state |= t << (4 * cell)
     if state == _GOAL:
         return 0
-    buckets = [[] for _ in range(220)]
-    buckets[h].append((state, pos[0], 0, h, man_total, pc0, pc1, s0, s1))
+    # buckets[f][g] = stack of nodes; top[f] = largest g with a stack
+    buckets = [[[] for _ in range(64)] for _ in range(220)]
+    top = [-1] * 220
+    buckets[h][0].append((state, pos[0], 0, h, man_total, pc0, pc1))
+    top[h] = 0
     best = {state: 0}
     best_get = best.get
+    edges, shift0, shift1, mandel, goal = _EDGES, _SHIFT0, _SHIFT1, _MANDEL, _GOAL
     cur = h
     while cur < 220:
-        bucket = buckets[cur]
-        if not bucket:
+        tg = top[cur]
+        if tg < 0:
             cur += 1
             continue
-        state, blank, g, h, man_total, pc0, pc1, s0, s1 = bucket.pop()
+        stack = buckets[cur][tg]
+        if not stack:
+            top[cur] = tg - 1
+            continue
+        state, blank, g, h, man_total, pc0, pc1 = stack.pop()
         if best_get(state, 999) < g:
             continue
-        if state == _GOAL:
+        if state == goal:
             return g
         ng = g + 1
-        for nb, sh_nb, sh_blank, d_orig, d_trans, bt in _EDGES[blank]:
+        hm1 = h - 1
+        for nb, sh_nb, sh_blank, d_orig, d_trans, bt, base in edges[blank]:
             t = (state >> sh_nb) & 15
             child = state + (t << sh_blank) - (t << sh_nb)
-            if best_get(child, 999) <= ng:
+            bg = best_get(child)
+            if bg is not None and bg <= ng:
                 continue
-            sh0, sh1 = _SHIFT[t]
-            nman = man_total + _MANDEL[t * 256 + blank * 16 + nb]
-            npc0 = pc0 + (d_orig << sh0)
+            nman = man_total + mandel[(t << 8) | base]
+            sh = 6 - ((nb & 3) << 1)
+            npc0 = pc0 + (d_orig << shift0[t])
             i0 = ((npc0 << 4) & 16777200) | nb
             i1 = ((npc0 >> 16) & 16777200) | nb
             i2 = ((npc0 >> 36) & 16777200) | nb
-            ns0 = nman + 2 * (
-                ((T0[i0 >> 2] >> (6 - ((i0 & 3) << 1))) & 3)
-                + ((T1[i1 >> 2] >> (6 - ((i1 & 3) << 1))) & 3)
-                + ((T2[i2 >> 2] >> (6 - ((i2 & 3) << 1))) & 3))
-            npc1 = pc1 + (d_trans << sh1)
+            ns0 = nman + 2 * (((T0[i0 >> 2] >> sh) & 3)
+                              + ((T1[i1 >> 2] >> sh) & 3)
+                              + ((T2[i2 >> 2] >> sh) & 3))
+            sh = 6 - ((bt & 3) << 1)
+            npc1 = pc1 + (d_trans << shift1[t])
             i0 = ((npc1 << 4) & 16777200) | bt
             i1 = ((npc1 >> 16) & 16777200) | bt
             i2 = ((npc1 >> 36) & 16777200) | bt
-            ns1 = nman + 2 * (
-                ((T0[i0 >> 2] >> (6 - ((i0 & 3) << 1))) & 3)
-                + ((T1[i1 >> 2] >> (6 - ((i1 & 3) << 1))) & 3)
-                + ((T2[i2 >> 2] >> (6 - ((i2 & 3) << 1))) & 3))
+            ns1 = nman + 2 * (((T0[i0 >> 2] >> sh) & 3)
+                              + ((T1[i1 >> 2] >> sh) & 3)
+                              + ((T2[i2 >> 2] >> sh) & 3))
             nh = ns0 if ns0 > ns1 else ns1
-            if nh < h - 1:
-                nh = h - 1
+            if nh < hm1:
+                nh = hm1
             best[child] = ng
-            buckets[ng + nh].append(
-                (child, nb, ng, nh, nman, npc0, npc1, ns0, ns1))
+            f = ng + nh
+            buckets[f][ng].append((child, nb, ng, nh, nman, npc0, npc1))
+            if ng > top[f]:
+                top[f] = ng
     raise ValueError("unsolvable board")
-
 
 def main():
     in_path = None
